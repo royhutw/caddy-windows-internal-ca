@@ -1,0 +1,12 @@
+shared.psd1
+config.psd1
+*.key
+*.pem
+*.crt
+*.csr
+data/
+logs/
+state/
+inbox/
+*.log
+manifest.sha256
