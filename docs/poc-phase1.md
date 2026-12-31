@@ -1,15 +1,14 @@
-
 # 階段 1：Windows 手動 PoC 操作清單
 
-對應規格書 v0.8.1。指令均以**系統管理員 Windows PowerShell 5.1** 執行。指令尚未在 Windows 實測，遇到差異請記下實際指令與訊息。
+對應規格書 v0.9。分為 **1A**（第 0 至 7 節：中央 CA 與 B 組）與 **1B**（第 8 節：共用 Proxy）；1A 通過後才做 1B。指令均以**系統管理員 Windows PowerShell 5.1** 執行。指令尚未在 Windows 實測，遇到差異請記下實際指令與訊息。
 
 ## 0. 環境與紀錄
 
-| 代號 | 主機                                            | 範例 IP       |
-| ---- | ----------------------------------------------- | ------------- |
-| R    | 離線 Root（測試用）                             | 不需網路      |
-| C    | 中央 CA，Windows Server，`ca.dev.example.com` | 192.168.10.10 |
-| G    | Gitea，`gitea.dev.example.com`                | 192.168.10.21 |
+| 代號 | 主機 | 範例 IP |
+| --- | --- | --- |
+| R | 離線 Root（測試用） | 不需網路 |
+| C | 中央 CA，Windows Server，`ca.dev.example.com` | 192.168.10.10 |
+| G | Gitea，`gitea.dev.example.com` | 192.168.10.21 |
 
 - 網域與 IP 請換成實際值。**不可使用正式 Root 私鑰。**
 - R、C、G 安裝 Git for Windows；C、G 開始前建立快照。
@@ -141,6 +140,9 @@ $cfg = @"
     log {
         output file C:/caddy/logs/caddy/caddy.log
     }
+    servers {
+        protocols h1 h2
+    }
     pki {
         ca corp {
             root {
@@ -170,10 +172,11 @@ ca.dev.example.com {
 }
 "@
 [IO.File]::WriteAllText("C:\caddy\Caddyfile", $cfg, (New-Object Text.UTF8Encoding($false)))
+C:\caddy\caddy.exe adapt --config C:\caddy\Caddyfile --adapter caddyfile --pretty
 C:\caddy\caddy.exe validate --config C:\caddy\Caddyfile
 ```
 
-預期：驗證通過。結果：
+預期：驗證通過。`validate` 須在服務停止時執行。結果：
 
 - [ ] 3.2 註冊服務、授權、啟動
 
@@ -182,7 +185,11 @@ sc.exe create caddy start= auto obj= "NT SERVICE\caddy" binPath= "C:\caddy\caddy
 sc.exe sidtype caddy unrestricted
 sc.exe failure caddy reset= 86400 actions= restart/5000/restart/10000/restart/60000
 sc.exe failureflag caddy 1
-icacls C:\caddy /grant "NT SERVICE\caddy:(OI)(CI)RX"
+icacls C:\caddy /grant "NT SERVICE\caddy:(RX)"
+icacls C:\caddy\caddy.exe /grant "NT SERVICE\caddy:(RX)"
+icacls C:\caddy\Caddyfile /grant "NT SERVICE\caddy:(R)"
+icacls C:\caddy\certs /grant "NT SERVICE\caddy:(OI)(CI)RX"
+if (Test-Path C:\caddy\pki) { icacls C:\caddy\pki /grant "NT SERVICE\caddy:(OI)(CI)RX" }
 icacls C:\caddy\data /grant "NT SERVICE\caddy:(OI)(CI)M"
 icacls C:\caddy\logs\caddy /grant "NT SERVICE\caddy:(OI)(CI)M"
 New-NetFirewallRule -DisplayName "PoC Caddy 443" -Direction Inbound -Protocol TCP -LocalPort 443 -RemoteAddress 192.168.10.21 -Action Allow
@@ -200,10 +207,14 @@ sc.exe qsidtype caddy
 sc.exe qfailure caddy
 $p = (Get-CimInstance Win32_Service -Filter "Name='caddy'").ProcessId
 Get-NetTCPConnection -State Listen -OwningProcess $p | Select-Object LocalAddress, LocalPort
+Get-NetUDPEndpoint -OwningProcess $p -ErrorAction SilentlyContinue | Select-Object LocalAddress, LocalPort
+icacls C:\caddy; icacls C:\caddy\Caddyfile; icacls C:\caddy\data; icacls C:\caddy\logs\caddy
 Get-ChildItem C:\caddy\data -Recurse | Select-Object FullName
 Test-Path "$env:APPDATA\Caddy"
 Test-Path "C:\Windows\ServiceProfiles\caddy\AppData\Roaming\Caddy"
 ```
+
+預期：沒有 UDP 443。另在資料夾「進階安全性」的「有效存取權」確認 `NT SERVICE\caddy` 無法寫入 `Caddyfile`。
 
 記錄：是否監聽 80、憑證快取路徑、是否產生第二套資料。
 
@@ -242,7 +253,7 @@ Get-NetTCPConnection -State Listen | Where-Object LocalPort -in 80,443,3000
 
 預期：健康檢查正常，3000 只聽 127.0.0.1，80、443 沒有被占用。結果：
 
-- [ ] 4.2 寫入 G 的 Caddyfile
+- [ ] 4.2 寫入 G 的 Caddyfile（**阻斷性測試**：`cert_issuer` 簽發未通過前，不做 1B，也不寫相依腳本）
 
 ```powershell
 $cfg = @"
@@ -256,13 +267,20 @@ $cfg = @"
     log {
         output file C:/caddy/logs/caddy/caddy.log
     }
-    acme_ca https://ca.dev.example.com/acme/corp/directory
+    cert_issuer acme {
+        dir https://ca.dev.example.com/acme/corp/directory
+        disable_tlsalpn_challenge
+    }
+    servers {
+        protocols h1 h2
+    }
 }
 gitea.dev.example.com {
     reverse_proxy 127.0.0.1:3000
 }
 "@
 [IO.File]::WriteAllText("C:\caddy\Caddyfile", $cfg, (New-Object Text.UTF8Encoding($false)))
+C:\caddy\caddy.exe adapt --config C:\caddy\Caddyfile --adapter caddyfile --pretty
 C:\caddy\caddy.exe validate --config C:\caddy\Caddyfile
 ```
 
@@ -290,7 +308,7 @@ function Show-Chain($fqdn) {
 Show-Chain gitea.dev.example.com
 ```
 
-預期：`[1]` 的指紋等於 2.3 的 Intermediate。序號／到期日／指紋：
+預期：`[1]` 的指紋等於 2.3 的 Intermediate；`caddy.log` 中只出現 `http-01`，沒有 `tls-alpn-01`；依 3.3 的指令確認沒有 UDP 443。序號／到期日／指紋：
 
 - [ ] 4.5 用戶端匯入 Root 後，開啟網頁並執行 `git clone`、`git push`。
 
@@ -343,13 +361,14 @@ Show-Chain gitea.dev.example.com
 Stop-Service caddy
 Get-ChildItem C:\caddy\data\certificates -Recurse -Directory
 New-Item -ItemType Directory -Force C:\caddy\backup
+# 只移動指定 FQDN 的憑證資料夾；不得移動 data\acme 下的帳戶資料
 Move-Item "<確認過的單一 FQDN 資料夾>" C:\caddy\backup\
 Start-Service caddy
 ```
 
-預期：清除後改由 `v2` 簽發；6.1 雜湊不變。結果：
+預期：清除後改由 `v2` 簽發。移動前後各執行一次 6.1，雜湊不變。結果：
 
-- [ ] 6.3 回滾：C 指回 `v1`，重啟，兩邊清快取。
+- [ ] 6.3 回滾：先確認 `v1` 的 Intermediate 與 Root 仍在效期內且受信任，再將 C 指回 `v1`，重啟，兩邊清快取。任一失效則不啟動。
 
 預期：恢復由 `v1` 簽發。結果：
 
@@ -376,19 +395,153 @@ Write-EventLog -LogName Application -Source InternalCA -EntryType Error -EventId
 Get-EventLog -LogName Application -Source InternalCA -Newest 1
 ```
 
+G 上以來源 `InternalCA-Gitea`、P 上以 `InternalCA-Proxy` 重複一次（Event ID 3101）。
+
 結果：
+
+## 8. 階段 1B：共用 Reverse Proxy（手動）
+
+只測 Caddy 行為。後端位址限制、排程、Mutex、自動回滾與 `-Emergency` 待腳本開發後測試。
+
+| 代號 | 主機 | 範例 IP |
+| --- | --- | --- |
+| P | 共用 Proxy（獨立 Windows Server） | 192.168.10.30 |
+| S1 | HTTP 測試後端 | 192.168.10.41 |
+| S2 | HTTPS 測試後端 | 192.168.10.43 |
+
+- [ ] 8.1 環境：`api1`、`api2`、`app.dev.example.com` 指向 P（C 與用戶端都要能解析）。在 C 開放 P 連 443：
+
+```powershell
+New-NetFirewallRule -DisplayName "PoC Caddy 443 P" -Direction Inbound -Protocol TCP -LocalPort 443 -RemoteAddress 192.168.10.30 -Action Allow
+```
+
+- [ ] 8.2 P 依 1.1、1.2、2.4 安裝並匯入 Root。
+
+- [ ] 8.3 HTTP 後端（S1，先依 1.1 安裝 Caddy，前景執行即可；S2 相同）。建立 `C:\t\Caddyfile`：
+
+```
+{
+    admin off
+}
+http://:8080 {
+    respond "host={hostport} xff={header.X-Forwarded-For}"
+}
+```
+
+```powershell
+C:\caddy\caddy.exe run --config C:\t\Caddyfile --adapter caddyfile
+```
+
+S1、S2 的防火牆只允許 P 連入測試 port。
+
+- [ ] 8.4 HTTPS 後端憑證（R），完成後將 `app.crt`、`app.key` 放到 S2 的 `C:\t`：
+
+```powershell
+& $ssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout app.key -subj "/CN=app.dev.example.com" -out app.csr
+@"
+basicConstraints = CA:FALSE
+keyUsage = critical,digitalSignature
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:app.dev.example.com
+"@ | Set-Content app.ext -Encoding ascii
+& $ssl x509 -req -in app.csr -CA root.crt -CAkey root.key -CAcreateserial -days 30 -sha256 -extfile app.ext -out app.crt
+```
+
+S2 的 `C:\t\Caddyfile`（啟動指令同 8.3）：
+
+```
+{
+    admin off
+    auto_https disable_redirects
+}
+app.dev.example.com:8443 {
+    tls C:/t/app.crt C:/t/app.key
+    respond "host={hostport} sni={http.request.tls.server_name}"
+}
+```
+
+- [ ] 8.5 P 的 Caddyfile。寫入後依 3.2 註冊服務與授權。
+
+```powershell
+$cfg = @'
+{
+    admin off
+    persist_config off
+    skip_install_trust
+    storage file_system {
+        root C:/caddy/data
+    }
+    log {
+        output file C:/caddy/logs/caddy/caddy.log
+    }
+    cert_issuer acme {
+        dir https://ca.dev.example.com/acme/corp/directory
+        disable_tlsalpn_challenge
+    }
+    servers {
+        protocols h1 h2
+    }
+}
+api1.dev.example.com {
+    reverse_proxy http://192.168.10.41:8080
+}
+api2.dev.example.com {
+    reverse_proxy http://192.168.10.41:8080
+}
+app.dev.example.com {
+    reverse_proxy https://192.168.10.43:8443 {
+        header_up Host {host}
+        transport http {
+            tls_server_name app.dev.example.com
+        }
+    }
+}
+'@
+[IO.File]::WriteAllText("C:\caddy\Caddyfile", $cfg, (New-Object Text.UTF8Encoding($false)))
+```
+
+防火牆開放 80（C 與用戶端）、443（用戶端）。
+
+- [ ] 8.6 多站台簽發與轉送：逐站執行 4.4 的 `Show-Chain`，並以瀏覽器開啟三個網址。
+
+預期：三張憑證都由目前 Intermediate 簽發；回應的 `host` 為用戶端使用的名稱，`app` 的 `sni` 為 `app.dev.example.com`。結果：
+
+- [ ] 8.7 Host 與 SNI 分離：`header_up Host` 改為 `backend.test`，重啟。
+
+預期：`sni` 不變。`host` 是否被後端接受請照實記錄。測完改回。
+
+- [ ] 8.8 後端驗證失敗。分別測試：(a) `tls_server_name` 改為 `wrong.dev.example.com`；(b) S2 換成自簽憑證。
+
+```powershell
+& $ssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout app.key -out app.crt -days 30 -subj "/CN=app.dev.example.com" -addext "subjectAltName=DNS:app.dev.example.com"
+```
+
+預期：兩者都回 502，日誌顯示憑證錯誤。測完還原 `tls_server_name` 與 8.4 的憑證。結果：
+
+- [ ] 8.9 單站簽發失敗：加入 `api3.dev.example.com`，但 C 上讓它解析到錯誤 IP。重啟 P。
+
+預期：`api3` 失敗；其他站台的序號與帳戶金鑰雜湊（6.1）不變。結果：
+
+- [ ] 8.10 更換 Intermediate：C 依 6.2 換版；P 停服務後只移動三個站台的憑證資料夾，再啟動。
+
+預期：三站改用新 Intermediate，帳戶金鑰雜湊不變。結果：
+
+- [ ] 8.11 依 3.3 的指令確認 P 沒有監聽 UDP 443。結果：
 
 ## 結果彙整
 
-| 項目                | 通過／失敗 | 與規格的差異 | 執行者／日期 |
-| ------------------- | ---------- | ------------ | ------------ |
-| 服務帳號與開機自啟  |            |              |              |
-| ACME 簽發與拒絕政策 |            |              |              |
-| 自動續約            |            |              |              |
-| Gitea HTTPS 與 Git  |            |              |              |
-| 更換與回滾          |            |              |              |
-| 快取路徑與帳戶金鑰  |            |              |              |
-| 時間檢查輸出格式    |            |              |              |
-| 取得伺服器憑證鏈    |            |              |              |
+| 項目 | 通過／失敗 | 與規格的差異 | 執行者／日期 |
+| --- | --- | --- | --- |
+| 服務帳號與開機自啟 | | | |
+| ACME 簽發與拒絕政策 | | | |
+| 自動續約 | | | |
+| Gitea HTTPS 與 Git | | | |
+| 更換與回滾 | | | |
+| 快取路徑與帳戶金鑰 | | | |
+| 時間檢查輸出格式 | | | |
+| 取得伺服器憑證鏈 | | | |
+| `cert_issuer` 與僅 HTTP-01（1A 阻斷項） | | | |
+| 服務帳號權限、UDP 443 | | | |
+| Proxy 多站台與 HTTPS 後端（1B） | | | |
 
 **進入階段 2 前：** 服務、簽發、更換與回滾三項需通過。任何失敗先保留指令輸出與 `caddy.log`，不要直接改到通過而沒留紀錄。

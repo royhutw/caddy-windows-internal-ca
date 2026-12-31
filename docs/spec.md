@@ -1,8 +1,15 @@
-# 內部 CA 與 Gitea HTTPS 腳本規格書（v0.8.1）
+# 內部 CA 與 Gitea HTTPS 腳本規格書（v0.9）
 
-日期：2026-12-30
+日期：2026-12-31
 
-狀態：已整合 v0.8 審查意見；部分項目完成 Linux PoC（第 10 節），Windows 尚未驗證
+狀態：已整合 v0.9 審查意見；部分項目完成 Linux PoC（第 10 節），Windows 尚未驗證
+
+## v0.9 修訂摘要
+
+- 新增 C 組共用 Reverse Proxy（7C）與 CA 端診斷 A-05。
+- ACME 用戶端改用 `cert_issuer`，停用 TLS-ALPN-01；各主機停用 HTTP/3。
+- 回滾前驗證舊憑證鏈；B-04 新增每日排程。
+- 調整服務帳號授權方式、Root 更換順序與驗收標準。
 
 ## v0.8.1 修訂摘要
 
@@ -23,21 +30,23 @@
 
 ## 1. 範圍
 
-| 包含                                       | 不包含                                                     |
-| ------------------------------------------ | ---------------------------------------------------------- |
-| 中央 CA（Caddy for Windows，ACME Server）  | 離線 Root CA 的建置與簽署操作                              |
-| Gitea 主機的 Caddy reverse proxy（ACME）   | Guacamole、IIS 等其他服務                                  |
-| 兩台主機本身的根憑證匯入                   | 開發機、Runner 的信任設定（Root 更換時依第 11 節人工處理） |
-| 以 `sc.exe` 註冊服務、Windows 防火牆規則 | OPNsense 與 DNS 的實際設定（僅列提示）                     |
-| Intermediate 到期監控排程                  | 郵件、即時通訊等外部通知整合                               |
+| 包含 | 不包含 |
+| --- | --- |
+| 中央 CA（A 組） | 離線 Root CA 的建置與簽署操作 |
+| Gitea 本機部署（B 組） | 後端應用（IIS、Web API 等）的安裝 |
+| 共用 Reverse Proxy（C 組） | URI 路徑分流、TCP／SSH 轉送、SNI passthrough |
+| 各主機 Root 信任、Windows 服務與防火牆 | OPNsense 與 DNS 的實際設定（僅列提示） |
+| 憑證到期監控排程 | 高可用、郵件或即時通訊通知整合 |
+
+B、C 為兩種部署模式，同一主機只能擇一；C 組不得與中央 CA 同機。
 
 ## 2. 架構
 
-| 層級            | 位置              | 效期             | 更新方式  |
-| --------------- | ----------------- | ---------------- | --------- |
-| Root CA         | 離線 OpenSSL 主機 | 25 年            | 手動      |
-| Intermediate CA | `ca.{domain}`   | 3 年             | 手動重簽  |
-| 網站憑證        | Gitea 上的 Caddy  | 168 小時（7 天） | ACME 自動 |
+| 層級 | 位置 | 效期 | 更新方式 |
+| --- | --- | --- | --- |
+| Root CA | 離線 OpenSSL 主機 | 25 年 | 手動 |
+| Intermediate CA | `ca.{domain}` | 3 年 | 手動重簽 |
+| 網站憑證 | Gitea 上的 Caddy | 168 小時（7 天） | ACME 自動 |
 
 「網站憑證自動續約」與「Intermediate 人工更新」是兩個獨立的生命週期。
 
@@ -49,6 +58,15 @@
 - 辦公室端的 `gitea.{domain}` 指向 OPNsense WAN `192.168.4.250`
 - LAN 內（含中央 CA）的 `gitea.{domain}` 必須解析為 Gitea **內部 IP**，ACME 驗證不經 NAT
 
+使用 C 組時：
+
+```
+用戶端 ──HTTPS──► 共用 Proxy ──HTTP／HTTPS──► 後端主機
+                      └─ ACME ──► 中央 CA
+```
+
+Proxy 只持有網站憑證，不得持有 Intermediate 私鑰。
+
 ## 3. 共通規則
 
 - **外部指令：** 逐一檢查 `$LASTEXITCODE`，不只依賴 `$ErrorActionPreference`。
@@ -59,7 +77,7 @@
 - **資料目錄：** Caddyfile 以 `storage file_system` 指定 `{InstallDir}\data`（檔內用正斜線，如 `C:/caddy/data`），不依賴任何帳號的 `%AppData%` 或 HOME。
 - **啟動方式：** 全域設 `persist_config off`，不使用 `--resume`；服務的執行指令明確指定 Caddyfile 完整路徑。手動執行 `caddy` 時也指定同一份 Caddyfile。
 - **日誌輪替：** 單檔 10 MB、保留 10 份且不超過 90 天（可調）；`01` 檢查磁碟可用空間。
-- **設定驗證：** 一律在 Caddy 服務停止時執行 `caddy validate`（運作中的 ACME 資料庫會被鎖住）；驗證後重新套用目錄權限。
+- **設定驗證：** 以 `caddy adapt` 檢視轉換結果，`caddy validate` 在服務停止時執行（運作中的資料庫會被鎖住），驗證後重新套用目錄權限。C-02 例外：以暫存 `storage` 路徑的副本驗證，縮短中斷時間。
 - **執行環境：** Windows PowerShell 5.1 以上，以系統管理員執行。
 - **作業系統：** 中央 CA 使用 Windows Server。
 - **編碼：** PS1、PSD1 用 UTF-8 with BOM；Caddyfile、`app.ini` 寫入時不加 BOM。PowerShell 產生或修改的文字檔一律經 `00-Common.ps1` 的寫檔函式，依檔案類型套用編碼，各腳本不自行寫檔；OpenSSL 等外部工具直接產生的檔案依工具原生方式建立，完成後由共用函式檢查存在性、權限與雜湊。無 BOM 使用 `[System.IO.File]::WriteAllText` 搭配 `New-Object System.Text.UTF8Encoding($false)`；Windows PowerShell 5.1 的 `-Encoding UTF8` 會加 BOM，不使用。
@@ -70,25 +88,28 @@
 - **服務帳號：** 使用虛擬帳號 `NT SERVICE\caddy`，不用 LocalSystem。
 - **Admin API：** Caddyfile 設 `admin off`。變更設定後以重啟服務套用，不使用 `caddy reload`。
 - **日誌內容：** 不記錄私鑰、ACME 帳戶金鑰與權杖。保留除錯所需路徑，紀錄檔只允許管理者與寫入者存取。
-- **憑證信任：** 信任存放區只由本套腳本管理：只匯入 `LocalMachine\Root`，兩台的 Caddyfile 全域都設 `skip_install_trust`，**不設定 `SSL_CERT_FILE`**。各組 `01` 與 `04` 檢查系統及使用者層級是否殘留 `SSL_CERT_FILE` 或 `SSL_CERT_DIR`，有則警告，不自動刪除。
+- **憑證信任：** 信任存放區只由本套腳本管理：只匯入 `LocalMachine\Root`，各主機的 Caddyfile 全域都設 `skip_install_trust`，**不設定 `SSL_CERT_FILE`**。各組 `01` 與 `04` 檢查系統及使用者層級是否殘留 `SSL_CERT_FILE` 或 `SSL_CERT_DIR`，有則警告，不自動刪除。
 - **紀錄：** 腳本紀錄寫入 `logs\script`，Caddy 服務紀錄寫入 `logs\caddy`；`data` 與 `logs` 分別設定權限。
 - **下載：** A-01、B-01 呼叫 `00-Common.ps1` 的同一個下載函式。版本只取自 `shared.psd1`，以官方 SHA-512 檔驗證，安裝後比對 `caddy.exe version`。
 - **憑證指紋：** 跨腳本傳遞與比對一律用憑證 DER 內容的 SHA-256；信任存放區操作（含 `certutil -delstore`）使用 SHA-1 Thumbprint。`active-ca.json` 與腳本輸出兩者都記錄。
+- **HTTP 版本：** 各主機 Caddyfile 全域設 `servers { protocols h1 h2 }`，不提供 HTTP/3，Caddy 不得監聽 UDP 443。
+- **信任鏈驗證：** 以 `X509Chain` 判定；本 PKI 無 CRL／OCSP，`RevocationMode` 設 `NoCheck`。OpenSSL 只用於取得伺服器送出的鏈，其輸出不代表信任成立。`OpenSslPath` 須為絕對路徑；B-01、C-01 記錄版本與 SHA-256，之後不符即停止，升級後須明確更新紀錄。
+- **回滾前檢查：** 啟動舊版前驗證網站憑證、Intermediate、Root 的效期與信任，任一不符即維持停止並寫入 Error。A-03 由生效版本重簽 `ca.{domain}` 憑證時，檢查 Intermediate 與 Root。
 - **腳本完整性：** 見 3.7。
 
 ### 3.1 目錄權限
 
-| 目標                                        | SYSTEM、Administrators | `NT SERVICE\caddy` |
-| ------------------------------------------- | ---------------------- | -------------------- |
-| 程式、Caddyfile、憑證                       | 完全控制               | 讀取                 |
-| 套件目錄（腳本、manifest）                  | 完全控制               | 無權限               |
-| Intermediate 私鑰                           | 完全控制               | 讀取                 |
-| `data`（ACME 帳戶金鑰、資料庫、網站私鑰） | 完全控制               | 修改                 |
-| `logs\caddy`（服務紀錄）                  | 完全控制               | 修改                 |
-| `logs\script`（腳本紀錄）                 | 完全控制               | 無權限               |
-| 其他帳號                                    | 無權限                 |                      |
+| 目標 | SYSTEM、Administrators | `NT SERVICE\caddy` |
+| --- | --- | --- |
+| 程式、Caddyfile、憑證 | 完全控制 | 讀取 |
+| 套件目錄（腳本、manifest） | 完全控制 | 無權限 |
+| Intermediate 私鑰 | 完全控制 | 讀取 |
+| `data`（ACME 帳戶金鑰、資料庫、網站私鑰） | 完全控制 | 修改 |
+| `logs\caddy`（服務紀錄） | 完全控制 | 修改 |
+| `logs\script`（腳本紀錄） | 完全控制 | 無權限 |
+| 其他帳號 | 無權限 |  |
 
-服務帳號的權限在服務註冊後授予（A-03、B-02）。服務註冊後執行 `sc.exe sidtype caddy unrestricted`、`sc.exe failureflag caddy 1`，並以 `qc`、`queryex`、`qsidtype`、`qfailure`、`qfailureflag` 查核執行指令、服務帳號、啟動類型、PID、Service SID 與失敗重啟設定。
+服務帳號的權限在服務註冊後授予（A-03、B-02、C-01）。只逐項授予上表需要的目錄與檔案，**不得在 `InstallDir` 根目錄授予可繼承權限**。服務註冊後執行 `sc.exe sidtype caddy unrestricted`、`sc.exe failureflag caddy 1`，並以 `qc`、`queryex`、`qsidtype`、`qfailure`、`qfailureflag` 查核執行指令、服務帳號、啟動類型、PID、Service SID 與失敗重啟設定。
 
 失敗重啟：5、10、60 秒，失敗計數 86400 秒後重置。實際間隔須實測，不能只以指令回傳成功認定。
 
@@ -118,6 +139,9 @@ Intermediate 私鑰只存在中央 CA，Gitea 主機不得存放。
     skip_install_trust
     storage file_system {
         root C:/caddy/data
+    }
+    servers {
+        protocols h1 h2
     }
     pki {
         ca {CaId} {
@@ -160,7 +184,7 @@ Intermediate 私鑰只存在中央 CA，Gitea 主機不得存放。
 - 必須重簽所有仍在使用的網站憑證。
 - 不能只等憑證到期。
 
-### 3.5 已接受風險：不使用 External Account Binding(EAB)
+### 3.5 已接受風險：不使用 EAB
 
 以防火牆與網域政策限制。來源 IP 限制不等於身分驗證：允許的主機一旦遭控制，攻擊者可申請政策範圍內的憑證。
 
@@ -171,81 +195,84 @@ Intermediate 私鑰只存在中央 CA，Gitea 主機不得存放。
 ### 3.6 `shared.psd1` 一致性
 
 - A-01 顯示 SHA-256。
-- B-01 以參數輸入中央 CA 的雜湊值，**不一致即停止**。
-- 兩台各自記錄該值；後續腳本發現檔案已變更即停止，需重跑 `01` 確認。
+- B-01、C-01 以參數輸入中央 CA 的雜湊值，**不一致即停止**。
+- 各主機記錄該值；後續腳本發現檔案已變更即停止，需重跑 `01` 確認。
 
 ### 3.7 腳本完整性
 
 - 套件目錄只允許 Administrators、SYSTEM 修改。
-- 打包時產生 `manifest.sha256`，涵蓋 `00-Common.ps1` 與所有 A、B 腳本。
-- A-01、B-01 以參數輸入 manifest 的預期 SHA-256（由套件目錄以外的管道取得），並記錄於 `state`。
+- 打包時產生 `manifest.sha256`，涵蓋 `00-Common.ps1` 與所有 A、B、C 腳本。
+- A-01、B-01、C-01 以參數輸入 manifest 的預期 SHA-256（由套件目錄以外的管道取得），並記錄於 `state`。
 - 各腳本在**載入 `00-Common.ps1` 之前**核對 manifest 與檔案雜湊，不符即停止。
 - 此檢查無法防範已取得管理員權限的攻擊者。
 
 ## 4. 檔案結構
 
-| 資料夾      | 檔案                               |
-| ----------- | ---------------------------------- |
-| `Common`  | `00-Common.ps1`、`shared.psd1` |
-| `A-CA`    | `config.psd1`、`01` 至 `04`  |
-| `B-Gitea` | `config.psd1`、`01` 至 `05`  |
+| 資料夾 | 檔案 |
+| --- | --- |
+| `Common` | `00-Common.ps1`、`shared.psd1` |
+| `A-CA` | `config.psd1`、`01` 至 `05` |
+| `B-Gitea` | `config.psd1`、`01` 至 `05` |
+| `C-Proxy` | `config.psd1`、`sites.psd1`、`01` 至 `04` |
 
-| B 組腳本 | 職責                                                                                                |
-| -------- | --------------------------------------------------------------------------------------------------- |
-| B-01     | 安裝與 Root 信任（`-RootOnly` 只匯入 Root）                                                       |
-| B-02     | Caddy reverse proxy 設定                                                                            |
-| B-03     | Gitea 切換                                                                                          |
-| B-04     | 一般驗證                                                                                            |
-| B-05     | Intermediate 更換後重新申請網站憑證（`-Emergency` 不放回舊憑證）；不重跑 B-03、不修改 `app.ini` |
+| B 組腳本 | 職責 |
+| --- | --- |
+| B-01 | 安裝與 Root 信任（`-RootOnly` 只匯入 Root） |
+| B-02 | Caddy reverse proxy 設定 |
+| B-03 | Gitea 切換 |
+| B-04 | 一般驗證 |
+| B-05 | Intermediate 更換後重新申請網站憑證（`-Emergency` 不放回舊憑證）；不重跑 B-03、不修改 `app.ini` |
 
-- 兩台主機都複製**整份套件**，只執行自己那一組。
+- 各主機都複製**整份套件**，只執行自己那一組。
 - `00-Common.ps1` 是共用函式（讀參數、替換 `{domain}`、寫檔、下載、紀錄、檢查），不需單獨執行。
 - 共用參數只寫在 `shared.psd1`，`config.psd1` 不得重複定義，重複時停止。
 - 各腳本啟動時檢查 `shared.psd1` 雜湊值（見 3.6）。
 
 ## 5. 參數檔
 
-### 5.1 `shared.psd1`（兩台相同）
+### 5.1 `shared.psd1`（各主機相同）
 
-| 參數                    | 預設值               | 說明                                   |
-| ----------------------- | -------------------- | -------------------------------------- |
-| `Domain`              | `dev.foo.bar.tw`   | 客戶主要修改項                         |
-| `CaFqdn`              | `ca.{domain}`      | 中央 CA 名稱                           |
-| `CaId`                | `corp`             | 決定 ACME 網址路徑                     |
-| `CaddyVersion`        | `2.11.9`           | 變更版本須重做第 10 節實測             |
-| `InstallDir`          | `C:\caddy`         |                                        |
-| `MaxClockSkewSeconds` | 60                   | 時間誤差上限                           |
-| `TimeSource`          | `time.windows.com` | NTP 主機（FQDN 或 IP）；可改為內部 NTP |
+| 參數 | 預設值 | 說明 |
+| --- | --- | --- |
+| `Domain` | `dev.foo.bar.tw` | 客戶主要修改項 |
+| `CaFqdn` | `ca.{domain}` | 中央 CA 名稱 |
+| `CaId` | `corp` | 決定 ACME 網址路徑 |
+| `CaddyVersion` | `2.11.9` | 變更版本須重做第 10 節實測 |
+| `InstallDir` | `C:\caddy` |  |
+| `MaxClockSkewSeconds` | 60 | 時間誤差上限 |
+| `TimeSource` | `time.windows.com` | NTP 主機（FQDN 或 IP）；可改為內部 NTP |
 
 ### 5.2 中央 CA
 
-| 參數                     | 預設值                                 | 說明                                          |
-| ------------------------ | -------------------------------------- | --------------------------------------------- |
-| `AllowedDomains`       | `@('*.{domain}')`                    | 僅允許單層子網域，拒絕裸網域與兩層以上        |
-| `NameConstraint`       | `{domain}`                           |                                               |
-| `IntermediateYears`    | 3                                      | 期望效期；天數換算見 A-02                     |
-| `RenewBeforeMonths`    | 6                                      | 開始警告的門檻                                |
-| `LeafLifetime`         | `168h`                               | 測試續約時可暫時調短                          |
-| `LeafMarginDays`       | 7                                      | Intermediate 剩餘效期的緩衝天數               |
-| `StopOnCriticalExpiry` | `$false`                             | 進入危急狀態時是否自動停止中央 CA             |
-| `MonitorTime`          | `08:00`                              | 每日檢查時間                                  |
-| `IntermediateCN`       | `Dev CI Intermediate CA`             |                                               |
-| `OpenSslPath`          | Git for Windows 內附的 `openssl.exe` |                                               |
-| `AcmeClientAddresses`  | IP 或 CIDR 網段清單                    | 允許連 443 的來源，日後加入其他 reverse proxy |
+| 參數 | 預設值 | 說明 |
+| --- | --- | --- |
+| `AllowedDomains` | `@('*.{domain}')` | 僅允許單層子網域，拒絕裸網域與兩層以上 |
+| `NameConstraint` | `{domain}` |  |
+| `IntermediateYears` | 3 | 期望效期；天數換算見 A-02 |
+| `RenewBeforeMonths` | 6 | 開始警告的門檻 |
+| `LeafLifetime` | `168h` | 測試續約時可暫時調短 |
+| `LeafMarginDays` | 7 | Intermediate 剩餘效期的緩衝天數 |
+| `StopOnCriticalExpiry` | `$false` | 進入危急狀態時是否自動停止中央 CA |
+| `MonitorTime` | `08:00` | 每日檢查時間 |
+| `IntermediateCN` | `Dev CI Intermediate CA` |  |
+| `OpenSslPath` | Git for Windows 內附的 `openssl.exe` |  |
+| `AcmeClientAddresses` | Gitea 主機 IP | 允許連 443 的來源，日後加入其他 reverse proxy |
 
 ### 5.3 Gitea
 
-| 參數                 | 預設值                                             |
-| -------------------- | -------------------------------------------------- |
-| `GiteaFqdn`        | `gitea.{domain}`                                 |
-| `AcmeDirectory`    | `https://{CaFqdn}/acme/{CaId}/directory`         |
-| `RootCertPath`     | `C:\caddy\certs\root.crt`                        |
-| `GiteaHttpPort`    | 3000                                               |
-| `AppIniPath`       | `C:\gitea\custom\conf\app.ini`（依實際安裝修改） |
-| `GiteaServiceName` | `gitea`                                          |
-| `CaAddress`        | 中央 CA IP                                         |
-| `RunnerAddresses`  | Runner IP                                          |
-| `OfficeSubnets`    | `192.168.4.0/24`                                 |
+| 參數 | 預設值 |
+| --- | --- |
+| `GiteaFqdn` | `gitea.{domain}` |
+| `AcmeDirectory` | `https://{CaFqdn}/acme/{CaId}/directory` |
+| `RootCertPath` | `C:\caddy\certs\root.crt` |
+| `GiteaHttpPort` | 3000 |
+| `AppIniPath` | `C:\gitea\custom\conf\app.ini`（依實際安裝修改） |
+| `GiteaServiceName` | `gitea` |
+| `CaAddress` | 中央 CA IP |
+| `RunnerAddresses` | Runner IP |
+| `OfficeSubnets` | `192.168.4.0/24` |
+| `OpenSslPath` | Git for Windows 內附的 `openssl.exe` |
+| `MonitorTime` | `08:00`（主機本地時間，`HH:mm`） |
 
 ## 6. A 組：中央 CA
 
@@ -308,21 +335,31 @@ Intermediate 私鑰只存在中央 CA，Gitea 主機不得存放。
 - 解析 `gitea.{domain}` 得到內部 IP。
 - 檢查時間同步與殘留的憑證環境變數。
 
+### A-05 CA 端診斷
+
+在中央 CA 執行，部署新站台前由管理者使用。
+
+- **輸入：** FQDN 清單與預期 IP。
+- **檢查：** 以中央 CA 實際的解析結果（含 `hosts`）比對 A、AAAA，不得有指向他處的位址；Proxy 已啟動時再測 TCP 80。
+- 只讀取，不變更設定。通過不代表簽發必定成功，仍以實際簽發為最後判定。
+
+**新增 ACME 用戶端：** 管理者更新 `AcmeClientAddresses`（填中央 CA 實際看到的來源 IP），再以現行版本執行 A-03。
+
 ### 6.1 A-03 回滾範圍
 
-| 項目                         | 處理                                          |
-| ---------------------------- | --------------------------------------------- |
-| 基準版本                     | `active-ca.json` 記錄的版本（失敗時不更新） |
-| Caddyfile                    | 還原備份，指回生效版本                        |
-| Intermediate 新舊資料夾      | 全部保留，不覆蓋、不刪除                      |
-| `ca.{domain}` 站台憑證快取 | 隔離新版快取，還原舊快取或由生效版本重簽      |
-| `LocalMachine\Root`        | 預設保留；僅移除本次新增者（見下）            |
-| 各版本的 `root.crt`        | 隨 Intermediate 版本資料夾保存，不覆蓋        |
-| ACME 帳戶與資料庫            | 不變動                                        |
+| 項目 | 處理 |
+| --- | --- |
+| 基準版本 | `active-ca.json` 記錄的版本（失敗時不更新） |
+| Caddyfile | 還原備份，指回生效版本 |
+| Intermediate 新舊資料夾 | 全部保留，不覆蓋、不刪除 |
+| `ca.{domain}` 站台憑證快取 | 隔離新版快取，還原舊快取或由生效版本重簽 |
+| `LocalMachine\Root` | 預設保留；僅移除本次新增者（見下） |
+| 各版本的 `root.crt` | 隨 Intermediate 版本資料夾保存，不覆蓋 |
+| ACME 帳戶與資料庫 | 不變動 |
 
 **Root 移除條件：** A-03 匯入前以指紋（Thumbprint）檢查信任存放區並記錄結果。只有「執行前不存在、由本次匯入」的憑證，回滾時才移除。沿用同一張 Root 的一般重簽不會移除任何憑證；更換 Root 失敗時只移除新 Root，舊 Root 保留（Root 洩漏情境除外，見第 11 節）。
 
-回滾時先停止服務，還原並驗證後啟動，再執行 A-04。若已有主機執行過 B-05，需以舊指紋再執行一次。
+回滾時先停止服務，還原後依第 3 節「回滾前檢查」驗證，通過才啟動，再執行 A-04。若已有主機執行過 B-05，需以舊指紋再執行一次。
 
 ### 6.2 Intermediate 到期監控
 
@@ -338,12 +375,12 @@ A-03 建立 Windows 工作排程器工作，執行 A-04 的排程模式。
 
 **狀態判定**（符合多項時取較嚴重者）
 
-| 狀態   | 條件（Intermediate 剩餘效期）                 | 事件類型／ID  | 處理                                                |
-| ------ | --------------------------------------------- | ------------- | --------------------------------------------------- |
-| 正常   | 多於 `RenewBeforeMonths`                    | 僅寫腳本紀錄  | 無                                                  |
-| 警告   | `RenewBeforeMonths` 以內                    | Warning／2001 | 安排重簽                                            |
-| 危急   | 不超過 `LeafLifetime` 加 `LeafMarginDays` | Error／3001   | `StopOnCriticalExpiry` 為 `$true` 時停止中央 CA |
-| 已過期 | `UtcNow >= NotAfter`                        | Error／3002   | 一律停止中央 CA                                     |
+| 狀態 | 條件（Intermediate 剩餘效期） | 事件類型／ID | 處理 |
+| --- | --- | --- | --- |
+| 正常 | 多於 `RenewBeforeMonths` | 僅寫腳本紀錄 | 無 |
+| 警告 | `RenewBeforeMonths` 以內 | Warning／2001 | 安排重簽 |
+| 危急 | 不超過 `LeafLifetime` 加 `LeafMarginDays` | Error／3001 | `StopOnCriticalExpiry` 為 `$true` 時停止中央 CA |
+| 已過期 | `UtcNow >= NotAfter` | Error／3002 | 一律停止中央 CA |
 
 - 服務未執行、憑證鏈不符等其他檢查失敗，寫入 Error／3003。
 - `StopOnCriticalExpiry` 為 `$false` 時，不代表已簽發的憑證在 Intermediate 到期後仍可使用。
@@ -357,7 +394,19 @@ A-03 建立 Windows 工作排程器工作，執行 A-04 的排程模式。
 
 事前需將 `root.crt` 放到 `RootCertPath`。
 
-Gitea 主機的 Caddyfile 全域同樣設定 `admin off`、`persist_config off`、`skip_install_trust` 與 `storage file_system`。
+Gitea 主機的 Caddyfile 全域同樣設定 `admin off`、`persist_config off`、`skip_install_trust` 與 `storage file_system`，並加入：
+
+```
+cert_issuer acme {
+    dir https://{CaFqdn}/acme/{CaId}/directory
+    disable_tlsalpn_challenge
+}
+servers {
+    protocols h1 h2
+}
+```
+
+上列內容與其他全域選項放在同一個全域區塊，不使用 `acme_ca`。
 
 ### B-01 安裝
 
@@ -393,6 +442,8 @@ Gitea 主機的 Caddyfile 全域同樣設定 `admin off`、`persist_config off`�
 - 資料位於 `{InstallDir}\data`，服務帳號與管理者的 `%AppData%` 沒有第二套正式資料。
 - 檢查時間同步與殘留的憑證環境變數。
 
+**排程模式：** B-03 完成後建立每日工作（條件同 6.2 的排程條件），事件來源 `InternalCA-Gitea`（B-02 註冊）。與 B-05 以 `Global\InternalCA-Gitea` 互斥。門檻與事件 ID 同 C-03。
+
 ### B-05 Intermediate 更換後重新申請憑證
 
 Caddy 不會因 Intermediate 更換或重啟就換掉既有網站憑證，需執行本步驟。
@@ -402,7 +453,7 @@ Caddy 不會因 Intermediate 更換或重啟就換掉既有網站憑證，需執
 - **動作：** 依 7.2 停止 Caddy、只將 `gitea.{domain}` 的憑證快取移到備份區，再啟動 Caddy。
 - **驗證：** 新憑證的序號已改變、伺服器送出的 Intermediate SHA-256 符合輸入值、憑證鏈完整。
 - **紀錄：** 新舊憑證的序號與 SHA-256。
-- **失敗處理：** 停止服務、隔離並保留新憑證資產、放回舊憑證、啟動。
+- **失敗處理：** 停止服務、隔離並保留新憑證資產、放回舊憑證，通過「回滾前檢查」後才啟動。
 - **`-Emergency`：** 失敗時隔離新憑證資產，Caddy 維持停止，**不得放回舊憑證**。
 
 ### B-04、B-05 共同檢查
@@ -416,11 +467,11 @@ Caddy 不會因 Intermediate 更換或重啟就換掉既有網站憑證，需執
 
 **Windows 防火牆（腳本建立）**
 
-| 主機    | Port（TCP） | 允許來源                                              | 用途                 |
-| ------- | ----------- | ----------------------------------------------------- | -------------------- |
-| 中央 CA | 443         | `AcmeClientAddresses`                               | ACME                 |
-| Gitea   | 443         | `OfficeSubnets`、`RunnerAddresses`、`CaAddress` | 網頁、Git、ACME 驗證 |
-| Gitea   | 80          | `CaAddress`                                         | ACME 驗證            |
+| 主機 | Port（TCP） | 允許來源 | 用途 |
+| --- | --- | --- | --- |
+| 中央 CA | 443 | `AcmeClientAddresses` | ACME |
+| Gitea | 443 | `OfficeSubnets`、`RunnerAddresses`、`CaAddress` | 網頁、Git、ACME 驗證 |
+| Gitea | 80 | `CaAddress` | ACME 驗證 |
 
 - 只管理腳本自己建立的規則（固定群組名稱），重跑時更新，不重複新增。
 - 檢查規則的 Profile、Direction、RemoteAddress、LocalPort，並區分本機與 GPO 規則。
@@ -444,26 +495,186 @@ Caddy 不會因 Intermediate 更換或重啟就換掉既有網站憑證，需執
 
 快取的目錄結構屬於 Caddy 實作細節，以 `2.11.9` 實測結果為準，換版需重新確認。
 
+## 7C. C 組：共用 Reverse Proxy
+
+獨立的 Windows Server 主機，代多個內部網站／Web API 終結 TLS，以主機名稱分流。一個站台對應一個 FQDN（`{name}.{domain}`）與一張憑證。下載、權限、時間同步、指紋、寫檔、完整性沿用第 3 節。
+
+| 編號 | 用途 |
+| --- | --- |
+| C-01 | 安裝與 Root 信任（`-RootOnly`） |
+| C-02 | 依 `sites.psd1` 套用站台（部署、新增、修改、移除） |
+| C-03 | 驗證與每日監控 |
+| C-04 | Intermediate 更換後重新申請憑證（`-Emergency`） |
+
+### C.1 參數
+
+`config.psd1`：
+
+| 參數 | 預設 | 說明 |
+| --- | --- | --- |
+| `ProxyIPAddress` | （必填） | 站台 DNS 應指向的位址 |
+| `CaServerAddresses` | （必填） | 中央 CA 的 IP，用於防火牆與後端排除清單 |
+| `AllowedClientRanges` | （必填） | 允許連入 80、443 的 IP／CIDR |
+| `AllowedUpstreamRanges` | （必填） | 允許的後端 IP／CIDR，正規化後比對 |
+| `RootCertPath` | `{InstallDir}\certs\root.crt` | Root 憑證 |
+| `OpenSslPath` | Git for Windows 內附 | 取得伺服器憑證鏈 |
+| `MonitorTime` | `08:00` | 主機本地時間 |
+
+`sites.psd1`：
+
+```powershell
+@{
+    Sites = @(
+        @{ Name = 'api1'; Upstream = 'http://192.168.1.11:80'; HealthPath = '/health' }
+        @{ Name = 'app';  Upstream = 'https://192.168.1.13:443'; TlsServerName = 'app.dev.foo.bar.tw' }
+    )
+}
+```
+
+- `Name`：小寫單一 DNS 標籤，不可重複，不可為 `ca`。
+- `Upstream`：只接受 `http(s)://IP:port`（IPv6 加方括號）。須在 `AllowedUpstreamRanges` 內；排除 loopback、link-local、IPv4-mapped IPv6、Proxy 所有介面及 `CaServerAddresses`。
+- `HealthPath`（選填）：以 `/` 開頭，不含空白、大括號、查詢字串。
+- `HostHeader`（選填）：覆寫送往後端的 `Host`，經格式驗證。
+- `TlsServerName`（選填）：只控制 SNI 與後端憑證名稱驗證，預設 `{name}.{domain}`；HTTP 後端設定此值時拒絕。
+- 所有欄位通過格式檢查後才寫入 Caddyfile。
+
+### C.2 C-01 安裝
+
+- 載入共用函式前核對 manifest；比對 `shared.psd1` 雜湊值與 `-ExpectedRootSha256`。
+- 服務 `caddy` 已存在且非 C 組所建、80／443 被占用、本機已部署 B 組時停止。
+- 安裝、匯入 Root、依 3.1 授權、註冊服務與防火牆，不啟動。
+- 確認可連到 ACME directory，否則停止並提示檢查 `AcmeClientAddresses`。
+- `-RootOnly`：只做檢查與 Root 匯入，不替換程式、不改權限。
+
+### C.3 C-02 套用站台
+
+**輸入：** 目前 Intermediate 的 SHA-256。
+
+**事前檢查**（任一失敗即不變更現況）
+
+- 參數格式與後端限制。
+- 本機解析的 A 記錄指向 `ProxyIPAddress`，不得有指向他處的 AAAA。中央 CA 端由 A-05 檢查。
+- 後端 TCP 可連線；有 `HealthPath` 時通過健康檢查。
+- HTTPS 後端憑證受本機信任，且名稱符合 `TlsServerName`。
+- ACME directory 可連線。
+- 顯示新增、修改、移除的差異並確認；移除須加 `-AllowRemove`。
+
+**Caddyfile**（由腳本產生，不手動編輯；路徑轉為正斜線，不得殘留未替換的變數）
+
+```
+{
+    admin off
+    persist_config off
+    skip_install_trust
+    storage file_system {
+        root C:/caddy/data
+    }
+    cert_issuer acme {
+        dir https://ca.{domain}/acme/{CaId}/directory
+        disable_tlsalpn_challenge
+    }
+    servers {
+        protocols h1 h2
+    }
+}
+api1.{domain} {
+    reverse_proxy http://192.168.1.11:80
+}
+app.{domain} {
+    reverse_proxy https://192.168.1.13:443 {
+        header_up Host {host}
+        transport http {
+            tls_server_name app.{domain}
+        }
+    }
+}
+```
+
+- HTTPS 後端一律產生 `header_up Host`：未設 `HostHeader` 用 `{host}`，有設用指定值。HTTP 後端只在有設時產生。
+- 後端憑證須由受信任的 CA 簽發，禁止 `tls_insecure_skip_verify`。
+
+**套用流程**
+
+1. 產生設定並驗證（第 3 節）。
+2. 備份現行 Caddyfile，原子替換，重啟服務。所有站台會短暫中斷。
+3. 逐站以正確 SNI 連線，驗證 SAN、Intermediate 指紋、憑證鏈、效期。每站逾時 120 秒，分別記錄。
+4. 任一失敗即還原上一版設定，通過「回滾前檢查」後啟動並再驗證。首次部署失敗則停止服務。
+5. 成功後建立或更新每日排程。
+
+**回滾與憑證資產**
+
+| 資產 | 處理 |
+| --- | --- |
+| 原有站台憑證、ACME 帳戶金鑰 | 不移動、不刪除 |
+| 新增站台的憑證資料 | 隔離保留 |
+| 只修改後端的站台 | 不重新申請 |
+| 移除站台的憑證資料 | 新設定驗證成功後才移至備份 |
+
+### C.4 C-03 驗證與監控
+
+- 逐站檢查 DNS、HTTP 轉 HTTPS、憑證鏈、SAN、Intermediate 指紋、到期日不晚於 Intermediate、後端健康。
+- 另檢查服務、開機自啟、防火牆、UDP 443 未監聽、時間同步。單一站台失敗仍檢查其餘站台，最後以非零代碼結束。
+- **健康檢查：** GET，逾時 5 秒（可調），只有 2xx 成功，不跟隨轉向；使用該站台的 `HostHeader`、`TlsServerName`，HTTPS 驗證憑證鏈與名稱。PowerShell 5.1 連 IP 時不易另指定 SNI，以 `SslStream` 實作。
+- **排程模式：** SYSTEM 每日執行，事件來源 `InternalCA-Proxy`（C-01 註冊）。
+
+| 狀況 | 事件類型／ID |
+| --- | --- |
+| 網站憑證剩餘少於 2 天 | Warning／2101 |
+| 剩餘少於 1 天或已過期 | Error／3101 |
+| 服務、憑證鏈或後端檢查失敗 | Error／3103 |
+
+### C.5 C-04 重新申請憑證
+
+- **輸入：** 新 Intermediate 的 SHA-256。
+- **動作：** 停止服務，依 7.2 將各站台憑證移至備份，啟動，逐站驗證；不動 ACME 帳戶金鑰。
+- **任一站台失敗即整批處理：**
+  - 一般模式：停止服務、隔離新憑證、還原全部舊憑證，通過「回滾前檢查」後啟動並驗證。
+  - `-Emergency`：停止服務、隔離新舊憑證，維持停止。
+
+### C.6 互斥
+
+C-02、C-03、C-04 共用 `Global\InternalCA-Proxy`，SYSTEM 與 Administrators 可使用；結束或例外都要釋放。手動執行等候 30 秒仍取不到即停止，排程取不到則略過（Information／1001）。取得 abandoned mutex 時，先確認服務、Caddyfile 與紀錄一致才繼續。
+
+### C.7 主機與網路
+
+| 項目 | 設定 |
+| --- | --- |
+| Proxy 入站 TCP 443 | `AllowedClientRanges` |
+| Proxy 入站 TCP 80 | `AllowedClientRanges`、`CaServerAddresses` |
+| 中央 CA 入站 TCP 443 | `AcmeClientAddresses` 含 Proxy |
+| 後端入站 | 只允許 Proxy |
+| 後端應用 | 只信任 Proxy 傳入的 `X-Forwarded-*` |
+
+僅供內部開發測試，不對網際網路開放。
+
+### C.8 備份
+
+備份 `data`、Caddyfile、`config.psd1`、`sites.psd1`、`shared.psd1`；含網站私鑰，限制存取。
+
+### C.9 Gitea 集中（選用，不寫腳本）
+
+在 `sites.psd1` 加入 `gitea`，手動將 `HTTP_ADDR` 改為 LAN IP、`REVERSE_PROXY_TRUSTED_PROXIES` 改為 Proxy IP，port 3000 只允許 Proxy，並停用該主機的 B 組服務。Git over SSH 不經 Proxy。
+
 ## 8. 維運
 
-| 事件                                     | 處理                                                                            |
-| ---------------------------------------- | ------------------------------------------------------------------------------- |
-| Intermediate 進入警告期（到期前 6 個月） | 先備份，再重跑 A-02、手動簽署、A-03、A-04、B-05；失敗依 6.1 回滾                |
-| Intermediate 進入危急狀態                | 立即完成重簽                                                                    |
-| Intermediate 已過期                      | 服務停止，視為中斷；完成重簽並以 A-03 啟用後恢復                                |
-| Intermediate 私鑰疑似外洩                | 立即停止中央 CA 服務，依第 11 節緊急更換 Root                                   |
-| 網站私鑰外洩                             | 清除該主機的私鑰與憑證快取後重新申請；舊憑證在到期前仍受信任                    |
-| 更換 Root                                | 依第 11 節                                                                      |
-| 更換網域                                 | 改 `shared.psd1` 並複製到兩台；A-02 起重做並重簽；重跑 B-02 至 B-04；更新 DNS |
-| Intermediate 私鑰遺失                    | 回 Root CA 重簽                                                                 |
+| 事件 | 處理 |
+| --- | --- |
+| Intermediate 進入警告期（到期前 6 個月） | 先備份，再重跑 A-02、手動簽署、A-03、A-04、B-05；失敗依 6.1 回滾 |
+| Intermediate 進入危急狀態 | 立即完成重簽 |
+| Intermediate 已過期 | 服務停止，視為中斷；完成重簽並以 A-03 啟用後恢復 |
+| Intermediate 私鑰疑似外洩 | 立即停止中央 CA 服務，依第 11 節緊急更換 Root |
+| 網站私鑰外洩 | 清除該主機的私鑰與憑證快取後重新申請；舊憑證在到期前仍受信任 |
+| 更換 Root | 依第 11 節 |
+| 更換網域 | 改 `shared.psd1` 並複製到各主機；A-02 起重做並重簽；重跑 B-02 至 B-04；更新 DNS |
+| Intermediate 私鑰遺失 | 回 Root CA 重簽 |
 
 ### 8.1 備份與還原
 
-| 備份內容                               | 類別 | 還原目的                     |
-| -------------------------------------- | ---- | ---------------------------- |
-| Caddyfile、參數檔                      | 一般 | 還原服務設定                 |
-| `root.crt`、`intermediate.crt`     | 一般 | 還原信任鏈設定               |
-| Intermediate 私鑰                      | 敏感 | 還原簽發能力                 |
+| 備份內容 | 類別 | 還原目的 |
+| --- | --- | --- |
+| Caddyfile、參數檔 | 一般 | 還原服務設定 |
+| `root.crt`、`intermediate.crt` | 一般 | 還原信任鏈設定 |
+| Intermediate 私鑰 | 敏感 | 還原簽發能力 |
 | `data`（帳戶金鑰、資料庫、網站私鑰） | 敏感 | 還原 ACME 帳戶與憑證管理狀態 |
 
 - Intermediate 私鑰與 `data` 分開加密、分開存放。
@@ -515,6 +726,33 @@ Caddy 不會因 Intermediate 更換或重啟就換掉既有網站憑證，需執
 40. `B-01 -RootOnly` 不改變 `caddy.exe` 與目錄權限。
 41. `B-05 -Emergency` 失敗時服務維持停止。
 42. 以 `-SimulatedUtcNow` 模擬過期，寫入事件並停止服務。
+43. 由 `sites.psd1` 部署兩個站台，皆取得憑證並可連線。
+44. 新增第三個站台不改變既有站台的憑證序號。
+45. DNS 未指向 Proxy 時，C-02 停止且不變更現況。
+46. 套用失敗時還原上一版設定，原站台恢復服務。
+47. 未加 `-AllowRemove` 時不移除站台。
+48. 後端憑證不受信任時連線失敗。
+49. 重開機後 Proxy 服務自動啟動，各站台正常。
+50. 站台憑證自動續約成功。
+51. 非允許來源無法連到 Proxy。
+52. C-04 成功改用新 Intermediate。
+53. ACME 只使用 HTTP-01。
+54. 中央 CA 端解析錯誤時，部署失敗，原有站台與憑證不受影響。
+55. 有指向他處的 AAAA 記錄時停止部署。
+56. 未授權的後端位址被拒絕。
+57. HTTPS 後端名稱不符時連線失敗。
+58. HTTPS 後端的 Root 不受信任時連線失敗。
+59. 新增站台失敗後，原有憑證與帳戶金鑰不變。
+60. C-04 部分失敗時，一般與 Emergency 模式處理正確。
+61. UDP 443 未監聽；非允許來源無法連 TCP 443。
+62. 服務帳號無法修改 Caddyfile、腳本與 manifest，無法讀取 `state`。
+63. 排程能偵測即將過期與檢查失敗。
+64. `HostHeader` 不影響 TLS SNI。
+65. `TlsServerName` 與後端 SAN 不符時停止部署。
+66. 舊憑證鏈失效時，回滾不啟動服務。
+67. Mutex 阻止 C-02、C-03、C-04 並行。
+68. 健康檢查遇 3xx、4xx、5xx 判為失敗。
+69. OpenSSL 雜湊不符時停止檢查。
 
 續約紀錄需含：首次簽發時間、`NotBefore`／`NotAfter`、續約時間、新序號、新舊簽發者、服務狀態。第 13、14 項需另備可指定識別名稱的 ACME 測試工具。
 
@@ -522,18 +760,18 @@ Caddy 不會因 Intermediate 更換或重啟就換掉既有網站憑證，需執
 
 ### 已完成的 PoC（Linux，Caddy 2.11.9，臨時 CA，非 Windows）
 
-| 項目                                     | 結果                                                  |
-| ---------------------------------------- | ----------------------------------------------------- |
-| 只給 Root 憑證、不給 Root 私鑰           | 外部 Intermediate 簽發正常                            |
-| `allow` 設為 `*.dev.test`            | 單層通過；裸網域、兩層、其他網域被拒                  |
-| `challenges http-01`、168 小時效期     | 簽發正常                                              |
-| 服務運作中執行 `validate`              | 因資料庫鎖定而失敗                                    |
-| 更換 Intermediate 後僅重啟               | 兩端仍使用舊憑證                                      |
-| 清除兩端憑證快取後重啟                   | 改由新 Intermediate 簽發                              |
-| `intermediate_lifetime 3y`             | 設定載入失敗（不支援 `y`）                          |
-| `ca` 區塊內寫 `install_trust false`  | 設定載入失敗（無此選項）                              |
-| Intermediate 剩 1 天時申請 168h 憑證     | **仍簽發成功**，網站憑證到期日晚於 Intermediate |
-| 使用外部 Intermediate 啟動（短時間觀察） | `data` 內未產生另一套 Intermediate                  |
+| 項目 | 結果 |
+| --- | --- |
+| 只給 Root 憑證、不給 Root 私鑰 | 外部 Intermediate 簽發正常 |
+| `allow` 設為 `*.dev.test` | 單層通過；裸網域、兩層、其他網域被拒 |
+| `challenges http-01`、168 小時效期 | 簽發正常 |
+| 服務運作中執行 `validate` | 因資料庫鎖定而失敗 |
+| 更換 Intermediate 後僅重啟 | 兩端仍使用舊憑證 |
+| 清除兩端憑證快取後重啟 | 改由新 Intermediate 簽發 |
+| `intermediate_lifetime 3y` | 設定載入失敗（不支援 `y`） |
+| `ca` 區塊內寫 `install_trust false` | 設定載入失敗（無此選項） |
+| Intermediate 剩 1 天時申請 168h 憑證 | **仍簽發成功**，網站憑證到期日晚於 Intermediate |
+| 使用外部 Intermediate 啟動（短時間觀察） | `data` 內未產生另一套 Intermediate |
 
 ### Windows 待驗證
 
@@ -543,18 +781,20 @@ Caddy 不會因 Intermediate 更換或重啟就換掉既有網站憑證，需執
 - 自動續約、防火牆、回滾流程。
 - 監控排程與事件記錄。
 - 時間偏差量測的輸出解析、Named Mutex、`-RootOnly` 與 `-Emergency`。
+- `cert_issuer` 的轉換結果與實際簽發、UDP 443 未監聽。
+- C 組多站台簽發、HTTPS 後端、憑證資產隔離與回滾。
 - 中央 CA 是否另外監聽 TCP 80（自動 HTTP 轉向），是否與 IIS 等服務衝突。
 
 ### 10.1 實測紀錄
 
-| 項目                    | Windows 版本 | Caddy 版本 | OpenSSL 版本 | 實際指令 | 預期結果 | 實際結果 | 執行者／日期 |
-| ----------------------- | ------------ | ---------- | ------------ | -------- | -------- | -------- | ------------ |
-| 離線 Root CA 簽署       |              |            |              |          |          |          |              |
-| 服務啟動與重啟          |              |            |              |          |          |          |              |
-| ACME 簽發與續約         |              |            |              |          |          |          |              |
-| 權限與防火牆            |              |            |              |          |          |          |              |
-| Intermediate 更換與回滾 |              |            |              |          |          |          |              |
-| 到期監控                |              |            |              |          |          |          |              |
+| 項目 | Windows 版本 | Caddy 版本 | OpenSSL 版本 | 實際指令 | 預期結果 | 實際結果 | 執行者／日期 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 離線 Root CA 簽署 |  |  |  |  |  |  |  |
+| 服務啟動與重啟 |  |  |  |  |  |  |  |
+| ACME 簽發與續約 |  |  |  |  |  |  |  |
+| 權限與防火牆 |  |  |  |  |  |  |  |
+| Intermediate 更換與回滾 |  |  |  |  |  |  |  |
+| 到期監控 |  |  |  |  |  |  |  |
 
 ## 11. Root 更換 Runbook
 
@@ -562,23 +802,25 @@ Caddy 不會因 Intermediate 更換或重啟就換掉既有網站憑證，需執
 
 更換前先盤點。凡匯入過舊 Root 的系統都必須列入。清單同時記錄新舊 Root 的 SHA-256 與 Thumbprint。舊 `root.crt` 以含指紋的檔名另存，確認全部用戶端完成更換前不得刪除。
 
-| 用戶端     | 信任存放區                     | 負責人 | 新 Root 已部署 | 舊 Root 已移除 |
-| ---------- | ------------------------------ | ------ | -------------- | -------------- |
-| 中央 CA    | Windows `LocalMachine\Root`  |        |                |                |
-| Gitea 主機 | Windows `LocalMachine\Root`  |        |                |                |
-| Runner     | 依作業系統與工具               |        |                |                |
-| 開發機     | Windows、Git、Java、Firefox 等 |        |                |                |
+| 用戶端 | 信任存放區 | 負責人 | 新 Root 已部署 | 舊 Root 已移除 |
+| --- | --- | --- | --- | --- |
+| 中央 CA | Windows `LocalMachine\Root` |  |  |  |
+| Gitea 主機 | Windows `LocalMachine\Root` |  |  |  |
+| 共用 Proxy | Windows `LocalMachine\Root` |  |  |  |
+| HTTPS 後端主機 | 依作業系統與服務 |  |  |  |
+| Runner | 依作業系統與工具 |  |  |  |
+| 開發機 | Windows、Git、Java、Firefox 等 |  |  |  |
 
 開發機與 Runner 的部署、移除屬本套腳本範圍外的人工作業。
 
 ### 11.2 計畫性更換
 
 1. 離線建立新 Root。
-2. 將新 Root 部署到清單內所有用戶端，新舊並存。
-3. 執行 A-02、新 Root 簽署、A-03。
-4. 在 Gitea 主機放入新 `root.crt`，執行 `B-01 -RootOnly`、B-05。只有 Caddyfile、ACME URL、CA ID 或代理設定變更時才重跑 B-02。
+2. 將新 Root 部署到清單內所有用戶端，新舊並存。Gitea 用 `B-01 -RootOnly`，Proxy 用 `C-01 -RootOnly`。
+3. 中央 CA 執行 A-02、新 Root 簽署、A-03。
+4. 執行 B-05、C-04；HTTPS 後端重新簽發自身憑證。只有 Caddyfile、ACME URL、CA ID 或代理設定變更時才重跑 B-02。
 5. 驗證所有用戶端可正常連線。
-6. 從所有用戶端移除舊 Root。
+6. 確認 Proxy 的所有 HTTPS 後端都不再使用舊鏈後，從所有用戶端移除舊 Root。
 
 ### 11.3 Root 或 Intermediate 私鑰疑似外洩
 
@@ -589,7 +831,7 @@ Caddy 不會因 Intermediate 更換或重啟就換掉既有網站憑證，需執
 3. 離線建立新 Root。
 4. 將新 Root 部署到所有用戶端。
 5. 執行 A-02、簽署、A-03（不得沿用舊私鑰）。
-6. 重簽所有網站憑證（`B-01 -RootOnly`、`B-05 -Emergency`）。
+6. 重簽所有網站憑證（`B-01 -RootOnly`、`B-05 -Emergency`；`C-01 -RootOnly`、`C-04 -Emergency`；HTTPS 後端各自重簽）。
 7. 驗證舊憑證鏈在各用戶端不再受信任。
 
 - 移除舊 Root 由各主機管理者人工執行，例如以系統管理員執行 `certutil -delstore Root <舊 Thumbprint>`，之後確認存放區內已無該指紋。
@@ -597,8 +839,8 @@ Caddy 不會因 Intermediate 更換或重啟就換掉既有網站憑證，需執
 
 ## 12. 待決定事項
 
-| 事項                   | 目前預設              | 需決定                                   |
-| ---------------------- | --------------------- | ---------------------------------------- |
-| 到期警告通知管道       | 只寫 Windows 事件記錄 | 是否接入郵件或既有監控系統，以及由誰查看 |
-| 危急時是否自動停止簽發 | 不停止                | 是否改為停止                             |
-| 用戶端清單與負責人     | 空白                  | 填寫 11.1                                |
+| 事項 | 目前預設 | 需決定 |
+| --- | --- | --- |
+| 到期警告通知管道 | 只寫 Windows 事件記錄 | 是否接入郵件或既有監控系統，以及由誰查看 |
+| 危急時是否自動停止簽發 | 不停止 | 是否改為停止 |
+| 用戶端清單與負責人 | 空白 | 填寫 11.1 |
