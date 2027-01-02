@@ -1,8 +1,15 @@
-# 內部 CA 與 Gitea HTTPS 腳本規格書（v0.9）
+# 內部 CA 與 Gitea HTTPS 腳本規格書（v0.9.1）
 
-日期：2026-12-31
+日期：2027-01-02
 
-狀態：已整合 v0.9 審查意見；部分項目完成 Linux PoC（第 10 節），Windows 尚未驗證
+狀態：Windows 手動 PoC 階段 1 完成（第 10 節）；腳本尚未開發
+
+## v0.9.1 修訂摘要
+
+- C 組支援多後端、主動健康檢查與主機名稱後端。
+- 依現有 Root 工具改為支援 Intermediate CRL（3.4）。
+- 網站憑證監控門檻改按效期比例。
+- 記錄 Windows PoC 結果。
 
 ## v0.9 修訂摘要
 
@@ -93,7 +100,7 @@ Proxy 只持有網站憑證，不得持有 Intermediate 私鑰。
 - **下載：** A-01、B-01 呼叫 `00-Common.ps1` 的同一個下載函式。版本只取自 `shared.psd1`，以官方 SHA-512 檔驗證，安裝後比對 `caddy.exe version`。
 - **憑證指紋：** 跨腳本傳遞與比對一律用憑證 DER 內容的 SHA-256；信任存放區操作（含 `certutil -delstore`）使用 SHA-1 Thumbprint。`active-ca.json` 與腳本輸出兩者都記錄。
 - **HTTP 版本：** 各主機 Caddyfile 全域設 `servers { protocols h1 h2 }`，不提供 HTTP/3，Caddy 不得監聽 UDP 443。
-- **信任鏈驗證：** 以 `X509Chain` 判定；本 PKI 無 CRL／OCSP，`RevocationMode` 設 `NoCheck`。OpenSSL 只用於取得伺服器送出的鏈，其輸出不代表信任成立。`OpenSslPath` 須為絕對路徑；B-01、C-01 記錄版本與 SHA-256，之後不符即停止，升級後須明確更新紀錄。
+- **信任鏈驗證：** 以 `X509Chain` 判定；網站憑證沒有 CRL／OCSP 資訊，`RevocationMode` 設 `NoCheck`，Intermediate 的撤銷狀態另依 3.4 檢查。OpenSSL 只用於取得伺服器送出的鏈，其輸出不代表信任成立。`OpenSslPath` 須為絕對路徑；B-01、C-01 記錄版本與 SHA-256，之後不符即停止，升級後須明確更新紀錄。
 - **回滾前檢查：** 啟動舊版前驗證網站憑證、Intermediate、Root 的效期與信任，任一不符即維持停止並寫入 Error。A-03 由生效版本重簽 `ca.{domain}` 憑證時，檢查 Intermediate 與 Root。
 - **腳本完整性：** 見 3.7。
 
@@ -178,7 +185,10 @@ Intermediate 私鑰只存在中央 CA，Gitea 主機不得存放。
 
 ### 3.4 撤銷政策
 
-本 PKI 不提供 CRL／OCSP 或自動撤銷。有洩漏疑慮時依第 11 節更換 Root。
+- 離線 Root 工具簽出的 Intermediate 含 CRL Distribution Point（`CA_CRL_URL`），可撤銷 Intermediate。網站憑證不含 CDP，無法個別撤銷。不提供 OCSP。
+- CRL 網址須讓所有用戶端持續可連；CRL 到期前由離線 Root 重新產生並發布，即使沒有撤銷任何憑證。
+- A-03、A-04 由 Intermediate 的 CDP 下載 CRL，以 Root 驗章，檢查 `nextUpdate` 與 Intermediate 是否被撤銷。
+- 部分用戶端不檢查 CRL。私鑰疑似外洩時，撤銷 Intermediate 之外，仍依第 11 節更換 Root。
 
 - 更換 Root 不會讓舊 Intermediate 自動失效；必須在**所有**用戶端移除舊 Root。
 - 必須重簽所有仍在使用的網站憑證。
@@ -250,7 +260,7 @@ Intermediate 私鑰只存在中央 CA，Gitea 主機不得存放。
 | `NameConstraint` | `{domain}` |  |
 | `IntermediateYears` | 3 | 期望效期；天數換算見 A-02 |
 | `RenewBeforeMonths` | 6 | 開始警告的門檻 |
-| `LeafLifetime` | `168h` | 測試續約時可暫時調短 |
+| `LeafLifetime` | `168h` | 可依需求縮短；短於 24 小時時顯示警告 |
 | `LeafMarginDays` | 7 | Intermediate 剩餘效期的緩衝天數 |
 | `StopOnCriticalExpiry` | `$false` | 進入危急狀態時是否自動停止中央 CA |
 | `MonitorTime` | `08:00` | 每日檢查時間 |
@@ -308,7 +318,7 @@ Intermediate 私鑰只存在中央 CA，Gitea 主機不得存放。
 - **`active-ca.json` 內容：** 版本資料夾、Intermediate 與 Root 指紋、啟用時間、上次驗證成功時間。
 - **互斥：** 全程（含回滾）持有 Named Mutex `Global\InternalCA-Maintenance`。內部呼叫 A-04 驗證時在同一程序、同一執行緒執行。
 - **事件來源：** 註冊 Windows 事件來源 `InternalCA`。
-- **事前檢查：** 時間同步；憑證鏈；憑證與私鑰公鑰相符；Basic Constraints、Key Usage、SKI、AKI、Name Constraints；`NotBefore`／`NotAfter`；實際效期與參數相符（容許差 1 天）；效期未超過 Root；`NotAfter - UtcNow > LeafLifetime + LeafMarginDays`。
+- **事前檢查：** 時間同步；憑證鏈；憑證與私鑰公鑰相符；Basic Constraints、Key Usage、SKI、AKI、Name Constraints；`NotBefore`／`NotAfter`；實際效期與參數相符（容許差 1 天）；效期未超過 Root；`NotAfter - UtcNow > LeafLifetime + LeafMarginDays`。CRL 可下載、未過期且此 Intermediate 未被撤銷；允許 CRL Distribution Point 擴充欄位。
 - **切換順序：**
   1. 匯入 `root.crt`（先記錄指紋是否已存在），備份 Caddyfile。
   2. 停止服務，確認 Caddy 程序已完全結束。
@@ -362,6 +372,15 @@ Intermediate 私鑰只存在中央 CA，Gitea 主機不得存放。
 回滾時先停止服務，還原後依第 3 節「回滾前檢查」驗證，通過才啟動，再執行 A-04。若已有主機執行過 B-05，需以舊指紋再執行一次。
 
 ### 6.2 Intermediate 到期監控
+
+**CRL 檢查**（A-04 手動與排程模式）
+
+| 狀況 | 事件類型／ID | 處理 |
+| --- | --- | --- |
+| CRL 距 `nextUpdate` 少於 30 天 | Warning／2002 | 重新產生並發布 |
+| CRL 無法下載、驗章失敗或已過期 | Error／3004 | 立即修復 |
+| Intermediate 已撤銷 | Error／3005 | 停止中央 CA |
+
 
 A-03 建立 Windows 工作排程器工作，執行 A-04 的排程模式。
 
@@ -525,17 +544,24 @@ Caddy 不會因 Intermediate 更換或重啟就換掉既有網站憑證，需執
 ```powershell
 @{
     Sites = @(
-        @{ Name = 'api1'; Upstream = 'http://192.168.1.11:80'; HealthPath = '/health' }
-        @{ Name = 'app';  Upstream = 'https://192.168.1.13:443'; TlsServerName = 'app.dev.foo.bar.tw' }
+        @{ Name = 'api1'; Upstreams = @('http://192.168.1.11:80') }
+        @{ Name = 'app'
+           Upstreams = @('https://app-be1.dev.foo.bar.tw:443', 'https://app-be2.dev.foo.bar.tw:443')
+           HealthPath = '/'; HostHeader = 'upstream'; LoadBalance = 'round_robin' }
     )
 }
 ```
 
 - `Name`：小寫單一 DNS 標籤，不可重複，不可為 `ca`。
-- `Upstream`：只接受 `http(s)://IP:port`（IPv6 加方括號）。須在 `AllowedUpstreamRanges` 內；排除 loopback、link-local、IPv4-mapped IPv6、Proxy 所有介面及 `CaServerAddresses`。
-- `HealthPath`（選填）：以 `/` 開頭，不含空白、大括號、查詢字串。
-- `HostHeader`（選填）：覆寫送往後端的 `Host`，經格式驗證。
-- `TlsServerName`（選填）：只控制 SNI 與後端憑證名稱驗證，預設 `{name}.{domain}`；HTTP 後端設定此值時拒絕。
+- `Upstreams`：一個以上的 `http(s)://主機:port`，主機為 IP 或 FQDN。同一站台須同一 scheme，且全為 IP 或全為 FQDN。
+- 後端 IP（FQDN 則解析出的所有 A、AAAA）須在 `AllowedUpstreamRanges` 內；排除 loopback、link-local、IPv4-mapped IPv6、Proxy 所有介面及 `CaServerAddresses`。
+- 後端 FQDN 不得與本 Proxy 任何站台 FQDN 相同，否則會形成迴圈。
+- FQDN 後端在執行期由 Caddy 重新解析，範圍檢查只在 C-02、C-03 進行，DNS 須由受控人員管理。
+- `HealthPath`：多後端時必填，單一後端選填；以 `/` 開頭，不含空白、大括號、查詢字串。
+- `HealthInterval`（選填）：預設 `10s`。
+- `LoadBalance`（選填）：`round_robin`（預設）、`least_conn`、`ip_hash`、`cookie`、`first`。有狀態的應用用 `cookie`。
+- `HostHeader`（選填）：未設定時保留用戶端原始 Host；`upstream` 表示使用後端主機名稱與 port；其他值為固定名稱。
+- `TlsServerName`（選填，僅 HTTPS）：控制 SNI 與憑證名稱驗證。IP 後端預設 `{name}.{domain}`；FQDN 後端未設定時，以各後端名稱驗證。設定後套用到該站台所有後端，每台憑證都須包含此名稱。
 - 所有欄位通過格式檢查後才寫入 Caddyfile。
 
 ### C.2 C-01 安裝
@@ -554,8 +580,8 @@ Caddy 不會因 Intermediate 更換或重啟就換掉既有網站憑證，需執
 
 - 參數格式與後端限制。
 - 本機解析的 A 記錄指向 `ProxyIPAddress`，不得有指向他處的 AAAA。中央 CA 端由 A-05 檢查。
-- 後端 TCP 可連線；有 `HealthPath` 時通過健康檢查。
-- HTTPS 後端憑證受本機信任，且名稱符合 `TlsServerName`。
+- 所有後端 TCP 可連線並通過健康檢查；有後端失敗時停止，除非指定 `-AllowDegraded`（至少一台須健康）。
+- 每台 HTTPS 後端的憑證受本機信任且名稱相符。
 - ACME directory 可連線。
 - 顯示新增、修改、移除的差異並確認；移除須加 `-AllowRemove`。
 
@@ -581,16 +607,22 @@ api1.{domain} {
     reverse_proxy http://192.168.1.11:80
 }
 app.{domain} {
-    reverse_proxy https://192.168.1.13:443 {
-        header_up Host {host}
-        transport http {
-            tls_server_name app.{domain}
-        }
+    reverse_proxy https://app-be1.{domain}:443 https://app-be2.{domain}:443 {
+        header_up Host {upstream_hostport}
+        lb_policy round_robin
+        lb_try_duration 5s
+        health_uri /
+        health_interval 10s
+        health_timeout 5s
+        health_status 2xx
+        transport http
     }
 }
 ```
 
-- HTTPS 後端一律產生 `header_up Host`：未設 `HostHeader` 用 `{host}`，有設用指定值。HTTP 後端只在有設時產生。
+- `header_up Host`：HTTPS 後端一律產生（`{host}`、`{upstream_hostport}` 或固定值）；HTTP 後端只在設定 `HostHeader` 時產生。
+- 固定 `HostHeader` 或保留原始 Host 時，健康檢查以 `health_headers` 帶相同的 `Host`（後者填站台 FQDN）。健康檢查的 Host 與 SNI 行為須實測。
+- 有 `TlsServerName` 時在 `transport http` 區塊加入 `tls_server_name`。
 - 後端憑證須由受信任的 CA 簽發，禁止 `tls_insecure_skip_verify`。
 
 **套用流程**
@@ -614,13 +646,15 @@ app.{domain} {
 
 - 逐站檢查 DNS、HTTP 轉 HTTPS、憑證鏈、SAN、Intermediate 指紋、到期日不晚於 Intermediate、後端健康。
 - 另檢查服務、開機自啟、防火牆、UDP 443 未監聽、時間同步。單一站台失敗仍檢查其餘站台，最後以非零代碼結束。
-- **健康檢查：** GET，逾時 5 秒（可調），只有 2xx 成功，不跟隨轉向；使用該站台的 `HostHeader`、`TlsServerName`，HTTPS 驗證憑證鏈與名稱。PowerShell 5.1 連 IP 時不易另指定 SNI，以 `SslStream` 實作。
-- **排程模式：** SYSTEM 每日執行，事件來源 `InternalCA-Proxy`（C-01 註冊）。
+- **健康檢查：** 逐台後端執行。GET，逾時 5 秒（可調），只有 2xx 成功，不跟隨轉向；Host 與 SNI 規則同 Caddyfile，HTTPS 驗證憑證鏈與名稱。部分失敗為 Warning／2103，全部失敗為 Error／3103。PowerShell 5.1 以 `SslStream` 實作 HTTPS 檢查。
+- **排程模式：** SYSTEM 執行，事件來源 `InternalCA-Proxy`（C-01 註冊）。效期取自實際憑證；短於 48 小時時每 15 分鐘執行，否則每日執行。B-04 相同。
+- **短效期限制：** 網站憑證在剩約三分之一時續約；中央 CA 停機超過剩餘時間即有站台過期（4 小時效期約 80 分鐘）。
 
 | 狀況 | 事件類型／ID |
 | --- | --- |
-| 網站憑證剩餘少於 2 天 | Warning／2101 |
-| 剩餘少於 1 天或已過期 | Error／3101 |
+| 網站憑證剩餘少於效期的 1/4 | Warning／2101 |
+| 剩餘少於效期的 1/8 或已過期 | Error／3101 |
+| 部分後端不健康 | Warning／2103 |
 | 服務、憑證鏈或後端檢查失敗 | Error／3103 |
 
 ### C.5 C-04 重新申請憑證
@@ -753,6 +787,11 @@ C-02、C-03、C-04 共用 `Global\InternalCA-Proxy`，SYSTEM 與 Administrators 
 67. Mutex 阻止 C-02、C-03、C-04 並行。
 68. 健康檢查遇 3xx、4xx、5xx 判為失敗。
 69. OpenSSL 雜湊不符時停止檢查。
+70. 一台後端停止時，站台仍可使用並產生 Warning；全部停止時回 503 並產生 Error。
+71. 後端 FQDN 解析到允許範圍外，或與站台 FQDN 相同時，C-02 停止。
+72. `HostHeader` 三種模式（原始、`upstream`、固定值）送出的 Host 正確。
+73. CRL 過期、無法下載或 Intermediate 已撤銷時，A-04 產生對應事件。
+74. 短效期憑證的監控頻率與比例門檻正確。
 
 續約紀錄需含：首次簽發時間、`NotBefore`／`NotAfter`、續約時間、新序號、新舊簽發者、服務狀態。第 13、14 項需另備可指定識別名稱的 ACME 測試工具。
 
@@ -773,28 +812,33 @@ C-02、C-03、C-04 共用 `Global\InternalCA-Proxy`，SYSTEM 與 Administrators 
 | Intermediate 剩 1 天時申請 168h 憑證 | **仍簽發成功**，網站憑證到期日晚於 Intermediate |
 | 使用外部 Intermediate 啟動（短時間觀察） | `data` 內未產生另一套 Intermediate |
 
+### 已完成的 PoC（Windows Server 2022，PowerShell 5.1，Caddy 2.11.9，手動）
+
+2027-01-02 由使用者執行回報。
+
+| 項目 | 結果 |
+| --- | --- |
+| 中央 CA 服務、ACME directory | 通過 |
+| 離線 Root 工具簽署、撤銷、重簽 Intermediate | 通過 |
+| Gitea 以 `cert_issuer` 取得憑證、網頁與 Git 操作 | 通過 |
+| 政策拒絕（裸網域、兩層、其他網域） | 通過 |
+| 自動續約（1 小時效期） | 通過 |
+| 異常終止後重啟、重開機自啟 | 通過 |
+| 回滾、後端驗證失敗、單站簽發失敗、換 Intermediate | 通過 |
+| 多後端與健康檢查（C 組手動設定） | 通過 |
+| 服務運作中執行 `validate` | 通過（與 Linux 不同） |
+| 事件記錄寫入（中央 CA） | 通過 |
+| 憑證快取路徑 | `C:\caddy\data\certificates` |
+
 ### Windows 待驗證
 
-- 上表全部項目。
-- 服務帳號、Service SID、目錄權限、開機啟動與失敗重啟。
-- `admin off` 下服務啟動與停止。
-- 自動續約、防火牆、回滾流程。
-- 監控排程與事件記錄。
-- 時間偏差量測的輸出解析、Named Mutex、`-RootOnly` 與 `-Emergency`。
-- `cert_issuer` 的轉換結果與實際簽發、UDP 443 未監聽。
-- C 組多站台簽發、HTTPS 後端、憑證資產隔離與回滾。
-- 中央 CA 是否另外監聽 TCP 80（自動 HTTP 轉向），是否與 IIS 等服務衝突。
-
-### 10.1 實測紀錄
-
-| 項目 | Windows 版本 | Caddy 版本 | OpenSSL 版本 | 實際指令 | 預期結果 | 實際結果 | 執行者／日期 |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| 離線 Root CA 簽署 |  |  |  |  |  |  |  |
-| 服務啟動與重啟 |  |  |  |  |  |  |  |
-| ACME 簽發與續約 |  |  |  |  |  |  |  |
-| 權限與防火牆 |  |  |  |  |  |  |  |
-| Intermediate 更換與回滾 |  |  |  |  |  |  |  |
-| 到期監控 |  |  |  |  |  |  |  |
+- 服務帳號的有效存取權（無法寫入 Caddyfile、無法讀取 `state`）。
+- 各主機 UDP 443 未監聽；中央 CA 是否監聽 TCP 80。
+- 防火牆來源限制（PoC 的 Gitea 規則未限制來源）。
+- Intermediate 檔案雜湊比對、短效 Intermediate 的簽發行為。
+- CRL 下載與各用戶端的撤銷檢查行為。
+- 健康檢查的 Host 與 SNI。
+- 監控排程、Named Mutex、`-RootOnly`、`-Emergency`。
 
 ## 11. Root 更換 Runbook
 

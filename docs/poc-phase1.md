@@ -126,7 +126,7 @@ C 上請先將 `v1\root.crt` 複製到 `C:\caddy\certs`。Thumbprint：
 
 ## 3. 中央 CA 服務（C）
 
-- [ ] 3.1 寫入 Caddyfile（不含 BOM）
+- [x] 3.1 寫入 Caddyfile（不含 BOM）
 
 ```powershell
 $cfg = @"
@@ -178,7 +178,7 @@ C:\caddy\caddy.exe validate --config C:\caddy\Caddyfile
 
 預期：驗證通過。`validate` 須在服務停止時執行。結果：
 
-- [ ] 3.2 註冊服務、授權、啟動
+- [x] 3.2 註冊服務、授權、啟動
 
 ```powershell
 sc.exe create caddy start= auto obj= "NT SERVICE\caddy" binPath= "C:\caddy\caddy.exe run --config C:\caddy\Caddyfile"
@@ -199,7 +199,7 @@ sc.exe query caddy
 
 預期：`RUNNING`。結果（含錯誤碼）：
 
-- [ ] 3.3 檢查查詢結果、監聽 port 與資料位置
+- [x] 3.3 檢查查詢結果、監聽 port 與資料位置
 
 ```powershell
 sc.exe qc caddy
@@ -218,13 +218,21 @@ Test-Path "C:\Windows\ServiceProfiles\caddy\AppData\Roaming\Caddy"
 
 記錄：是否監聽 80、憑證快取路徑、是否產生第二套資料。
 
-- [ ] 3.4 從 G 連 ACME directory
+- [x] 3.4 從 G 連 ACME directory
 
 ```powershell
 Invoke-RestMethod https://ca.dev.example.com/acme/corp/directory
 ```
 
-結果：
+結果：通過（回報日期 2027-01-01）。第 3 節完成。
+
+```
+newNonce   : https://ca.dev.example.com/acme/corp/new-nonce
+newAccount : https://ca.dev.example.com/acme/corp/new-account
+newOrder   : https://ca.dev.example.com/acme/corp/new-order
+revokeCert : https://ca.dev.example.com/acme/corp/revoke-cert
+keyChange  : https://ca.dev.example.com/acme/corp/key-change
+```
 
 ## 4. Gitea 切換（G）
 
@@ -545,3 +553,24 @@ app.dev.example.com {
 | Proxy 多站台與 HTTPS 後端（1B） | | | |
 
 **進入階段 2 前：** 服務、簽發、更換與回滾三項需通過。任何失敗先保留指令輸出與 `caddy.log`，不要直接改到通過而沒留紀錄。
+
+## 階段 1 回報紀錄（2027-01-02）
+
+環境：Windows Server 2022 Standard，PowerShell 5.1.20348.5622，Caddy 2.11.9，系統語系 en-US。依使用者回報整理，未附完整輸出者僅記結論。
+
+| 項目 | 結果 |
+| --- | --- |
+| 時間偏差（time.windows.com，5 次） | -0.008 至 -0.021 秒 |
+| 輸出格式 | `12:49:26, -00.0076311s` |
+| 中央 CA、Gitea、ACME 簽發、Git 操作 | 通過 |
+| 政策拒絕、自動續約、重啟與開機自啟 | 通過 |
+| `validate`（服務運作中） | 通過，未發生資料庫鎖定 |
+| 更換、撤銷重簽、回滾（air-gapped Root 工具） | 通過 |
+| 帳戶金鑰 | 回報可依實際狀況變更；未附雜湊比對 |
+| 網站憑證效期 | 回報依客戶需求最短 4 小時 |
+| 後端驗證失敗、單站簽發失敗、換 Intermediate | 通過 |
+| 多站台、多後端、健康檢查（1B） | 通過 |
+| 事件記錄（中央 CA） | 通過 |
+| 憑證快取路徑 | `C:\caddy\data\certificates` |
+
+尚無紀錄：UDP 443 與有效存取權、中央 CA 是否監聽 80、Intermediate 檔案雜湊比對、短效 Intermediate 測試、G 與 P 的事件記錄。
